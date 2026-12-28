@@ -18,7 +18,11 @@ ALL = TEXT + NUMS
 OPTIONAL = ["Style", "Lay Qty", "Previous Poly Output", "Today Poly Output",
             "TTL Poly Output", "Poly Rej.", "Poly WIP"]
 NO_LINE = "No Line (Poly)"
-SKIP_LINES = {"1ax", NO_LINE.lower()}
+SKIP_LINES = {"1ax", "noline(poly)"}
+
+
+def norm_line(name):
+    return re.sub(r"[\s\-_]+", "", name).lower()
 
 
 def num(v):
@@ -46,9 +50,9 @@ def read_report(path):
             line = None
         elif head and cells[head["Buyer"]]:
             if first:
-                line = re.sub(r"^Line\s+", "", first)
+                line = re.sub(r"^Line\s+", "", first, flags=re.IGNORECASE)
             resolved_line = line or NO_LINE
-            if resolved_line.lower() in SKIP_LINES:
+            if norm_line(resolved_line) in SKIP_LINES:
                 continue
             row = {c: cells[head[c]] for c in TEXT}
             row = {c: "" if v is None else str(v) for c, v in row.items()}
