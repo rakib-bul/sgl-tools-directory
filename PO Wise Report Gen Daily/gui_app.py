@@ -120,11 +120,18 @@ def build_views(rows, selected):
         page.append(total(f"Floor {f} Total", page, detail, line_totals, "floor", 1))
         floor_pages[f"Floor {f}"] = (["Line"] + detail, page)
 
+    buyer_cols = [c for c in summ if c != "Buyer"]
+    buyer_view = [([b] + merge(brows, buyer_cols), "", None)
+                  for b, brows in sorted(group(rows, lambda r: r["Buyer"]).items())]
+    buyer_view.append(total("Grand Total", buyer_view, buyer_cols,
+                            list(range(len(buyer_view))), "grand", 1))
+
     line_view.append(total("Grand Total", line_view, summ, grand_refs, "grand", 2))
     refs = list(range(len(floor_view)))
     floor_view.append(total("Grand Total", floor_view, summ, refs, "grand", 1))
     return {"Line Wise": (["Floor", "Line"] + summ, line_view),
             "Floor Summary": (["Floor"] + summ, floor_view),
+            "Buyer Wise": (["Buyer"] + buyer_cols, buyer_view),
             **floor_pages}
 
 
