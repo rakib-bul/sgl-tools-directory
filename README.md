@@ -50,13 +50,26 @@ Depending on the requirements of each project, tools may be developed using:
 
 SGL Tools Directory is an evolving collection. New tools, features, improvements, and optimizations will be added as workflow requirements change and new opportunities for automation are identified.
 
-## 👨‍💻 Developer
+## Developer Details
 
 **Developed by:** Rakib Hasan  
-**Department:** Management Information Systems (MIS)  
-**Organization:** Southern Garments Ltd.
+**Application:** SGL Tools Suite  
+**Version:** 1.0.0  
+**Country:** Bangladesh  
 
-Built with a focus on practical problem-solving, automation, and continuous improvement.
+### About the Developer
+SGL Tools Suite is independently developed by Rakib Hasan to streamline daily workflows, improve operational efficiency, and simplify repetitive tasks at Southern Garments Ltd.
+
+The suite is built with a focus on practicality, usability, and productivity, providing tools designed to address real-world workflow challenges.
+
+### Purpose
+To reduce manual work, improve data handling, minimize repetitive tasks, and make everyday operations more efficient through simple and purpose-built software solutions.
+
+### Contact
+**Developer:** Rakib Hasan  
+**Organization:** Southern garments LTD
+
+© 2026 Rakib Hasan. All rights reserved.
 
 ---
 
