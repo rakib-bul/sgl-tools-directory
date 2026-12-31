@@ -113,9 +113,17 @@ double cell_num_loose(const std::vector<xlsx::CellValue>& row, size_t col) {
     const auto& c = row[col];
     if (c.kind == xlsx::CellValue::Kind::Number) return std::isfinite(c.number) ? c.number : 0.0;
     if (c.kind == xlsx::CellValue::Kind::String && !c.text.empty()) {
+        // Some DHU workbooks store quantities as text with thousands separators
+        // (for example, "1,234").  strtod("1,234") returns 1, which silently
+        // corrupts the Checked and Good columns.
+        std::string normalized;
+        normalized.reserve(c.text.size());
+        for (char ch : c.text) {
+            if (ch != ',' && ch != ' ' && ch != '\t') normalized.push_back(ch);
+        }
         char* endp = nullptr;
-        double v = std::strtod(c.text.c_str(), &endp);
-        if (endp != c.text.c_str() && std::isfinite(v)) return v;
+        double v = std::strtod(normalized.c_str(), &endp);
+        if (endp != normalized.c_str() && *endp == '\0' && std::isfinite(v)) return v;
     }
     return 0.0;
 }
@@ -623,8 +631,18 @@ DhuReport DhuReport::load(const std::wstring& path, DhuMode mode) {
 
     if (mode == DhuMode::Sewing) {
         if (grid.size() < 8) throw std::runtime_error("No data rows found. Check the layout settings.");
-        auto find_col = [&](std::initializer_list<const char*> names, size_t fallback) -> size_t {
-            for (size_t r : {size_t(6), size_t(5)}) {
+        auto find_col = [&](std::initializer_list<const char*> names, size_t fallback,
+                            const char* substr_incl = nullptr,
+                            std::initializer_list<const char*> substr_excl = {},
+                            bool detail_first = false) -> size_t {
+            // This workbook's primary headers are on Excel row 5 (zero-based
+            // index 4).  Searching the defect-detail row first can find its
+            // secondary "Check Qty" at the far right instead of the real
+            // Check Qty column in E.
+            const auto header_rows = detail_first
+                ? std::vector<size_t>{5, 6, 4}
+                : std::vector<size_t>{4, 5, 6};
+            for (size_t r : header_rows) {
                 if (r >= grid.size()) continue;
                 for (size_t c = 0; c < grid[r].size(); ++c) {
                     std::string h = norm_alnum(cell_text(grid[r], c));
@@ -635,23 +653,59 @@ DhuReport DhuReport::load(const std::wstring& path, DhuMode mode) {
                     }
                 }
             }
+            if (substr_incl) {
+                for (size_t r : header_rows) {
+                    if (r >= grid.size()) continue;
+                    for (size_t c = 0; c < grid[r].size(); ++c) {
+                        std::string h = norm_alnum(cell_text(grid[r], c));
+                        std::string sub = (r == 5 && grid.size() > 6) ? norm_alnum(cell_text(grid[6], c)) : "";
+                        if (h.empty() || sub == "pct" || cell_text(grid[6], c).find('%') != std::string::npos) continue;
+                        if (h.find(substr_incl) != std::string::npos) {
+                            bool excluded = false;
+                            for (const char* ex : substr_excl) {
+                                if (h.find(ex) != std::string::npos) { excluded = true; break; }
+                            }
+                            if (!excluded) return c;
+                        }
+                    }
+                }
+            }
             return fallback;
         };
 
         size_t c_line = find_col({"line", "lineno"}, 1);
         size_t c_buyer = find_col({"buyer", "buyername"}, 2);
         size_t c_style = find_col({"style", "styleno", "stylerefno"}, 3);
-        size_t c_checked = find_col({"checked", "checkqty", "totalchecked", "ttlchecked", "inspectqty"}, 4);
-        size_t c_good = find_col({"good", "goodqty", "okqty", "passqty"}, 5);
-        size_t c_defects = find_col({"defects", "totaldefects", "ttldefects", "totaldefect"}, 148);
-        size_t c_reject = find_col({"reject", "rejectqty", "totalreject", "ttlreject", "rejectpcs"}, 149);
-        size_t c_alter = find_col({"alter", "alterqty", "totalalter", "ttlalter"}, 150);
-        size_t c_rect = find_col({"rectified", "alterrectified", "rectify"}, 152);
+        size_t c_checked = find_col(
+            {"checked", "checkqty", "checkedqty", "totalchecked", "ttlchecked", "totalcheck",
+             "ttlcheck", "totalgmtscheck", "gmtscheck", "inspectqty", "totalinspected", "qcqty"},
+            4, "check", {"pct", "uncheck"});
+        size_t c_good = find_col(
+            {"good", "goodqty", "totalgood", "okqty", "passqty", "totalpass", "freshqty"},
+            5, "good", {"pct"});
+        size_t c_defects = find_col(
+            {"defects", "defect", "totaldefects", "totaldefect", "ttldefects", "ttldefect",
+             "defectqty", "totaldefectqty", "totalgmtsdefect", "totalgmtsdefects", "noofdefects"},
+            148, "defect", {"pct", "dhu", "rate", "ratio"});
+        size_t c_reject = find_col(
+            // In the sewing workbook, "Total Reject" is the replacement
+            // bucket; the actual rejected garments are the "Reject" child
+            // under the adjacent "Total Gmts" header.
+            {"reject", "rejectqty", "ttlreject", "rejectpcs", "totalgmtsreject",
+             "gmtsreject", "rejqty"},
+            149, "reject", {"total", "balance", "replace", "pct", "ratio", "rate"}, true);
+        size_t c_alter = find_col(
+            {"alter", "alterqty", "totalalter", "ttlalter", "totalgmtsalter", "gmtsalter", "totalalterqty"},
+            150, "alter", {"balance", "replace", "rectif", "pending", "pct", "ratio", "rate"}, true);
+        size_t c_rect = find_col(
+            {"rectified", "alterrectified", "rectify", "totalrectified"},
+            152, "rectif", {"pct"});
 
         size_t def_end = std::min<size_t>(148, c_defects);
         std::vector<std::pair<size_t, std::string>> defect_cols;
         for (size_t c = 8; c < def_end; c += 2) {
-            defect_cols.push_back({c, trim(cell_text(grid[6], c))});
+            std::string dname = trim(cell_text(grid[6], c));
+            if (!dname.empty()) defect_cols.push_back({c, dname});
         }
         for (size_t r = 7; r < grid.size(); ++r) {
             const auto& row = grid[r];
@@ -659,18 +713,31 @@ DhuReport DhuReport::load(const std::wstring& path, DhuMode mode) {
             std::string col0 = trim(cell_text(row, 0));
             std::string comb = to_lower(col0 + " " + line);
             double checked = cell_num_loose(row, c_checked);
-            if (line.empty() || comb.find("total") != std::string::npos || checked == 0.0) continue;
+            double good = cell_num_loose(row, c_good);
+            double defects = cell_num_loose(row, c_defects);
+            double reject = cell_num_loose(row, c_reject);
+            double alter = cell_num_loose(row, c_alter);
+            double rectified = cell_num_loose(row, c_rect);
+
+            double row_defect_sum = 0.0;
+            for (const auto& dc : defect_cols) {
+                double dv = cell_num_loose(row, dc.first);
+                row_defect_sum += dv;
+            }
+            if (defects == 0.0 && row_defect_sum > 0.0) defects = row_defect_sum;
+            bool any_val = (checked != 0.0 || good != 0.0 || defects != 0.0 || reject != 0.0 || alter != 0.0);
+            if (line.empty() || comb.find("total") != std::string::npos || !any_val) continue;
 
             DhuSewingRow sr;
             sr.line = line;
             sr.buyer = trim(cell_text(row, c_buyer));
             sr.style = trim(cell_text(row, c_style));
             sr.checked = checked;
-            sr.good = cell_num_loose(row, c_good);
-            sr.defects = cell_num_loose(row, c_defects);
-            sr.reject = cell_num_loose(row, c_reject);
-            sr.alter = cell_num_loose(row, c_alter);
-            sr.rectified = cell_num_loose(row, c_rect);
+            sr.good = good;
+            sr.defects = defects;
+            sr.reject = reject;
+            sr.alter = alter;
+            sr.rectified = rectified;
             rep.sewing_rows.push_back(std::move(sr));
 
             for (const auto& dc : defect_cols) {
@@ -679,7 +746,9 @@ DhuReport DhuReport::load(const std::wstring& path, DhuMode mode) {
         }
         if (rep.sewing_rows.empty()) throw std::runtime_error("No data rows found. Check the layout settings.");
     } else {
-        auto find_fin_col = [&](std::initializer_list<const char*> names, size_t fallback) -> size_t {
+        auto find_fin_col = [&](std::initializer_list<const char*> names, size_t fallback,
+                                const char* substr_incl = nullptr,
+                                std::initializer_list<const char*> substr_excl = {}) -> size_t {
             for (size_t r : {size_t(5), size_t(4), size_t(6)}) {
                 if (r >= grid.size()) continue;
                 for (size_t c = 0; c < grid[r].size(); ++c) {
@@ -690,18 +759,42 @@ DhuReport DhuReport::load(const std::wstring& path, DhuMode mode) {
                     }
                 }
             }
+            if (substr_incl) {
+                for (size_t r : {size_t(5), size_t(4), size_t(6)}) {
+                    if (r >= grid.size()) continue;
+                    for (size_t c = 0; c < grid[r].size(); ++c) {
+                        std::string h = norm_alnum(cell_text(grid[r], c));
+                        if (h.empty() || cell_text(grid[r], c).find('%') != std::string::npos) continue;
+                        if (h.find(substr_incl) != std::string::npos) {
+                            bool excluded = false;
+                            for (const char* ex : substr_excl) {
+                                if (h.find(ex) != std::string::npos) { excluded = true; break; }
+                            }
+                            if (!excluded) return c;
+                        }
+                    }
+                }
+            }
             return fallback;
         };
 
         size_t c_sl = find_fin_col({"sl", "slno"}, 0);
         size_t c_buyer = find_fin_col({"buyer", "buyername"}, 2);
         size_t c_style = find_fin_col({"style", "styleno", "stylerefno"}, 3);
-        size_t c_checked = find_fin_col({"checked", "checkqty", "totalchecked"}, 4);
-        size_t c_good = find_fin_col({"good", "goodqty"}, 5);
-        size_t c_defects = find_fin_col({"defects", "totaldefects", "ttldefects"}, 8);
-        size_t c_reject = find_fin_col({"reject", "rejectqty", "totalreject"}, 9);
-        size_t c_alter = find_fin_col({"alter", "alterqty", "totalalter"}, 10);
-        size_t c_spot = find_fin_col({"spot", "spotqty"}, 11);
+        size_t c_checked = find_fin_col(
+            {"checked", "checkqty", "checkedqty", "totalchecked", "totalcheck", "totalgmtscheck", "gmtscheck"},
+            4, "check", {"pct", "uncheck"});
+        size_t c_good = find_fin_col({"good", "goodqty", "totalgood", "okqty", "passqty"}, 5, "good", {"pct"});
+        size_t c_defects = find_fin_col(
+            {"defects", "defect", "totaldefects", "totaldefect", "ttldefects", "ttldefect", "totalgmtsdefect"},
+            8, "defect", {"pct", "dhu", "rate", "ratio"});
+        size_t c_reject = find_fin_col(
+            {"reject", "rejectqty", "totalreject", "totalgmtsreject", "gmtsreject", "totalrejectqty"},
+            9, "reject", {"balance", "replace", "pct", "ratio", "rate"});
+        size_t c_alter = find_fin_col(
+            {"alter", "alterqty", "totalalter", "totalgmtsalter"},
+            10, "alter", {"balance", "replace", "pct", "ratio", "rate"});
+        size_t c_spot = find_fin_col({"spot", "spotqty", "totalspot"}, 11, "spot", {"pct"});
         size_t c_alt_rep = find_fin_col({"alterreplace"}, 12);
         size_t c_rej_rep = find_fin_col({"rejectreplace"}, 13);
         size_t c_rej_bal = find_fin_col({"rejectbalance"}, 14);
@@ -709,23 +802,29 @@ DhuReport DhuReport::load(const std::wstring& path, DhuMode mode) {
 
         for (size_t r = 6; r < grid.size(); ++r) {
             const auto& row = grid[r];
-            if (row.size() < 10) continue;
+            if (row.empty()) continue;
             std::string sl = trim(cell_text(row, c_sl));
-            std::string style = trim(cell_text(row, c_style));
-            std::string comb = to_lower(sl + " " + style);
+            std::string buyer = trim(cell_text(row, c_buyer));
+            std::string comb = to_lower(sl + " " + buyer);
             double checked = cell_num_loose(row, c_checked);
-            if (sl.empty() || comb.find("total") != std::string::npos || checked == 0.0) continue;
+            double good = cell_num_loose(row, c_good);
+            double defects = cell_num_loose(row, c_defects);
+            double reject = cell_num_loose(row, c_reject);
+            double alter = cell_num_loose(row, c_alter);
+            double spot = cell_num_loose(row, c_spot);
+            bool any_val = (checked != 0.0 || good != 0.0 || defects != 0.0 || reject != 0.0 || alter != 0.0 || spot != 0.0);
+            if (sl.empty() || comb.find("total") != std::string::npos || !any_val) continue;
 
             DhuFinishingRow fr;
             fr.sl = sl;
-            fr.buyer = trim(cell_text(row, c_buyer));
-            fr.style = style;
+            fr.buyer = buyer;
+            fr.style = trim(cell_text(row, c_style));
             fr.checked = checked;
-            fr.good = cell_num_loose(row, c_good);
-            fr.defects = cell_num_loose(row, c_defects);
-            fr.reject = cell_num_loose(row, c_reject);
-            fr.alter = cell_num_loose(row, c_alter);
-            fr.spot = cell_num_loose(row, c_spot);
+            fr.good = good;
+            fr.defects = defects;
+            fr.reject = reject;
+            fr.alter = alter;
+            fr.spot = spot;
             fr.alter_replace = cell_num_loose(row, c_alt_rep);
             fr.reject_replace = cell_num_loose(row, c_rej_rep);
             fr.reject_balance = cell_num_loose(row, c_rej_bal);
@@ -739,38 +838,64 @@ DhuReport DhuReport::load(const std::wstring& path, DhuMode mode) {
 
 PreviewData DhuReport::build_preview() const {
     PreviewData pd;
+    auto natural_less = [](const std::string& a, const std::string& b) {
+        char* ea = nullptr;
+        char* eb = nullptr;
+        long na = std::strtol(a.c_str(), &ea, 10);
+        long nb = std::strtol(b.c_str(), &eb, 10);
+        if (ea != a.c_str() && eb != b.c_str() && na != nb) return na < nb;
+        return a < b;
+    };
+
     if (mode == DhuMode::Sewing) {
         PreviewTable sum_t;
         sum_t.name = "Summary";
-        sum_t.headers = {"Group", "Checked", "Good", "Alter", "Reject", "Alter pending", "Defects", "DHU %"};
+        sum_t.headers = {"Group", "Checked", "Good", "Alter", "Reject", "Alter pending",
+                         "Defects", "DHU %", "Alter %", "Reject %", "Pass %"};
 
         double t_chk = 0, t_good = 0, t_alt = 0, t_rej = 0, t_rect = 0, t_def = 0;
-        std::map<std::string, std::vector<const DhuSewingRow*>> by_line, by_buyer;
-        std::unordered_map<std::string, double> buyer_defects;
+        std::map<std::string, std::vector<const DhuSewingRow*>> by_line, by_buyer, by_style;
+        std::unordered_map<std::string, double> buyer_defects, style_defects;
         for (const auto& r : sewing_rows) {
             t_chk += r.checked; t_good += r.good; t_alt += r.alter;
             t_rej += r.reject; t_rect += r.rectified; t_def += r.defects;
             by_line[r.line].push_back(&r);
             by_buyer[r.buyer].push_back(&r);
+            by_style[r.style].push_back(&r);
             buyer_defects[r.buyer] += r.defects;
+            style_defects[r.style] += r.defects;
         }
         auto add_sum_row = [&](const std::string& label, double chk, double good, double alt,
                                double rej, double rect, double def, const std::string& kind) {
             double dhu = chk > 0 ? (100.0 * def / chk) : 0.0;
+            double alt_p = chk > 0 ? (100.0 * alt / chk) : 0.0;
+            double rej_p = chk > 0 ? (100.0 * rej / chk) : 0.0;
+            double pass_p = chk > 0 ? (100.0 * good / chk) : 0.0;
             sum_t.rows.push_back({
                 {label, fmt_num(chk), fmt_num(good), fmt_num(alt), fmt_num(rej),
-                 fmt_num(alt - rect), fmt_num(def), fmt_num(dhu, 2) + "%"},
+                 fmt_num(alt - rect), fmt_num(def),
+                 fmt_num(dhu, 2) + "%", fmt_num(alt_p, 2) + "%",
+                 fmt_num(rej_p, 2) + "%", fmt_num(pass_p, 2) + "%"},
                 kind
             });
         };
         add_sum_row("All lines (Total)", t_chk, t_good, t_alt, t_rej, t_rect, t_def, "total");
-        for (const auto& kv : by_line) {
+
+        std::vector<std::string> lines_sorted;
+        for (const auto& kv : by_line) lines_sorted.push_back(kv.first);
+        std::sort(lines_sorted.begin(), lines_sorted.end(), natural_less);
+
+        std::string worst_line;
+        double worst_line_dhu = -1.0;
+        for (const auto& ln : lines_sorted) {
             double chk = 0, good = 0, alt = 0, rej = 0, rect = 0, def = 0;
-            for (const auto* r : kv.second) {
+            for (const auto* r : by_line[ln]) {
                 chk += r->checked; good += r->good; alt += r->alter;
                 rej += r->reject; rect += r->rectified; def += r->defects;
             }
-            add_sum_row("Line " + kv.first, chk, good, alt, rej, rect, def, "");
+            double dhu = chk > 0 ? (100.0 * def / chk) : 0.0;
+            if (dhu > worst_line_dhu) { worst_line_dhu = dhu; worst_line = ln; }
+            add_sum_row("Line " + ln, chk, good, alt, rej, rect, def, "");
         }
         std::vector<std::string> buyers;
         for (const auto& kv : by_buyer) buyers.push_back(kv.first);
@@ -786,6 +911,39 @@ PreviewData DhuReport::build_preview() const {
             add_sum_row(b, chk, good, alt, rej, rect, def, "");
         }
         pd.tables.push_back(std::move(sum_t));
+
+        // By Style
+        PreviewTable st_t;
+        st_t.name = "By Style";
+        st_t.headers = {"Style", "Checked", "Good", "Alter", "Reject", "Alter pending",
+                        "Defects", "DHU %", "Alter %", "Reject %", "Pass %"};
+        std::vector<std::string> styles;
+        for (const auto& kv : by_style) styles.push_back(kv.first);
+        std::sort(styles.begin(), styles.end(), [&](const std::string& a, const std::string& b) {
+            return style_defects[a] > style_defects[b];
+        });
+        std::string worst_style;
+        double worst_style_dhu = -1.0;
+        for (const auto& st : styles) {
+            double chk = 0, good = 0, alt = 0, rej = 0, rect = 0, def = 0;
+            for (const auto* r : by_style[st]) {
+                chk += r->checked; good += r->good; alt += r->alter;
+                rej += r->reject; rect += r->rectified; def += r->defects;
+            }
+            double dhu = chk > 0 ? (100.0 * def / chk) : 0.0;
+            if (dhu > worst_style_dhu) { worst_style_dhu = dhu; worst_style = st; }
+            double alt_p = chk > 0 ? (100.0 * alt / chk) : 0.0;
+            double rej_p = chk > 0 ? (100.0 * rej / chk) : 0.0;
+            double pass_p = chk > 0 ? (100.0 * good / chk) : 0.0;
+            st_t.rows.push_back({
+                {st, fmt_num(chk), fmt_num(good), fmt_num(alt), fmt_num(rej),
+                 fmt_num(alt - rect), fmt_num(def),
+                 fmt_num(dhu, 2) + "%", fmt_num(alt_p, 2) + "%",
+                 fmt_num(rej_p, 2) + "%", fmt_num(pass_p, 2) + "%"},
+                ""
+            });
+        }
+        pd.tables.push_back(std::move(st_t));
 
         // Defects Pareto
         PreviewTable def_t;
@@ -805,10 +963,10 @@ PreviewData DhuReport::build_preview() const {
         }
         pd.tables.push_back(std::move(def_t));
 
-        // Data Quality
+        // Data Quality & Analytical Insights
         PreviewTable dq_t;
         dq_t.name = "Data Quality";
-        dq_t.headers = {"Check", "Result"};
+        dq_t.headers = {"Check / Insight", "Result"};
         int zero_cnt = 0, silent_cnt = 0, diff_cnt = 0, rect_cnt = 0;
         double zero_chk = 0, silent_pcs = 0;
         for (const auto& r : sewing_rows) {
@@ -824,6 +982,16 @@ PreviewData DhuReport::build_preview() const {
         dq_t.rows.push_back({{"Pieces altered/rejected on those rows", fmt_num(silent_pcs)}, ""});
         dq_t.rows.push_back({{"Rows where checked differs from good + alter + reject", fmt_num(diff_cnt)}, ""});
         dq_t.rows.push_back({{"Rows where rectified exceeds altered", fmt_num(rect_cnt)}, ""});
+        if (!worst_line.empty()) {
+            dq_t.rows.push_back({{"Highest DHU Line", "Line " + worst_line + " (" + fmt_num(worst_line_dhu, 2) + "%)"}, ""});
+        }
+        if (!worst_style.empty()) {
+            dq_t.rows.push_back({{"Highest DHU Style", worst_style + " (" + fmt_num(worst_style_dhu, 2) + "%)"}, ""});
+        }
+        if (!ranked.empty()) {
+            double top_sh = total_def > 0 ? (100.0 * ranked[0].second / total_def) : 0.0;
+            dq_t.rows.push_back({{"Top Defect", ranked[0].first + " (" + fmt_num(ranked[0].second) + ", " + fmt_num(top_sh, 1) + "%)"}, ""});
+        }
         pd.tables.push_back(std::move(dq_t));
 
         pd.status_text = "Loaded " + std::to_string(sewing_rows.size()) + " sewing rows";
@@ -832,27 +1000,32 @@ PreviewData DhuReport::build_preview() const {
         PreviewTable sum_t;
         sum_t.name = "Summary";
         sum_t.headers = {"Buyer", "Checked", "Good", "Reject", "Alter", "Spot",
-                         "Reject Balance", "Alter Balance", "Defects", "DHU %", "Reject %"};
+                         "Reject Balance", "Alter Balance", "Defects", "DHU %", "Reject %", "Alter %", "Pass %"};
         double t_chk = 0, t_good = 0, t_rej = 0, t_alt = 0, t_spot = 0, t_rb = 0, t_ab = 0, t_def = 0;
-        std::map<std::string, std::vector<const DhuFinishingRow*>> by_buyer;
-        std::unordered_map<std::string, double> buyer_score;
+        std::map<std::string, std::vector<const DhuFinishingRow*>> by_buyer, by_style;
+        std::unordered_map<std::string, double> buyer_score, style_score;
         for (const auto& r : finishing_rows) {
             t_chk += r.checked; t_good += r.good; t_rej += r.reject; t_alt += r.alter;
             t_spot += r.spot; t_rb += r.reject_balance; t_ab += r.alter_balance; t_def += r.defects;
             by_buyer[r.buyer].push_back(&r);
+            by_style[r.style].push_back(&r);
             buyer_score[r.buyer] += r.defects + r.reject;
+            style_score[r.style] += r.defects + r.reject;
         }
-        auto add_fin_row = [&](const std::string& label, double chk, double good, double rej, double alt,
+        auto add_fin_row = [&](PreviewTable& target, const std::string& label, double chk, double good, double rej, double alt,
                                double spot, double rb, double ab, double def, const std::string& kind) {
             double dhu = chk > 0 ? (100.0 * def / chk) : 0.0;
             double rj = chk > 0 ? (100.0 * rej / chk) : 0.0;
-            sum_t.rows.push_back({
+            double al = chk > 0 ? (100.0 * alt / chk) : 0.0;
+            double ps = chk > 0 ? (100.0 * good / chk) : 0.0;
+            target.rows.push_back({
                 {label, fmt_num(chk), fmt_num(good), fmt_num(rej), fmt_num(alt), fmt_num(spot),
-                 fmt_num(rb), fmt_num(ab), fmt_num(def), fmt_num(dhu, 2) + "%", fmt_num(rj, 2) + "%"},
+                 fmt_num(rb), fmt_num(ab), fmt_num(def),
+                 fmt_num(dhu, 2) + "%", fmt_num(rj, 2) + "%", fmt_num(al, 2) + "%", fmt_num(ps, 2) + "%"},
                 kind
             });
         };
-        add_fin_row("All buyers (Total)", t_chk, t_good, t_rej, t_alt, t_spot, t_rb, t_ab, t_def, "total");
+        add_fin_row(sum_t, "All buyers (Total)", t_chk, t_good, t_rej, t_alt, t_spot, t_rb, t_ab, t_def, "total");
         std::vector<std::string> buyers;
         for (const auto& kv : by_buyer) buyers.push_back(kv.first);
         std::sort(buyers.begin(), buyers.end(), [&](const std::string& a, const std::string& b) {
@@ -864,9 +1037,28 @@ PreviewData DhuReport::build_preview() const {
                 chk += r->checked; good += r->good; rej += r->reject; alt += r->alter;
                 spot += r->spot; rb += r->reject_balance; ab += r->alter_balance; def += r->defects;
             }
-            add_fin_row(b, chk, good, rej, alt, spot, rb, ab, def, "");
+            add_fin_row(sum_t, b, chk, good, rej, alt, spot, rb, ab, def, "");
         }
         pd.tables.push_back(std::move(sum_t));
+
+        PreviewTable st_t;
+        st_t.name = "By Style";
+        st_t.headers = {"Style", "Checked", "Good", "Reject", "Alter", "Spot",
+                        "Reject Balance", "Alter Balance", "Defects", "DHU %", "Reject %", "Alter %", "Pass %"};
+        std::vector<std::string> styles;
+        for (const auto& kv : by_style) styles.push_back(kv.first);
+        std::sort(styles.begin(), styles.end(), [&](const std::string& a, const std::string& b) {
+            return style_score[a] > style_score[b];
+        });
+        for (const auto& st : styles) {
+            double chk = 0, good = 0, rej = 0, alt = 0, spot = 0, rb = 0, ab = 0, def = 0;
+            for (const auto* r : by_style[st]) {
+                chk += r->checked; good += r->good; rej += r->reject; alt += r->alter;
+                spot += r->spot; rb += r->reject_balance; ab += r->alter_balance; def += r->defects;
+            }
+            add_fin_row(st_t, st, chk, good, rej, alt, spot, rb, ab, def, "");
+        }
+        pd.tables.push_back(std::move(st_t));
 
         PreviewTable dq_t;
         dq_t.name = "Data Quality";
@@ -946,7 +1138,10 @@ void DhuReport::export_xlsx(const std::wstring& path) const {
         summary.set_string(1, 1, "Southern Garments LTD, Sewing End Line Inspection Report", title_st);
         if (!period.empty()) summary.set_string(2, 1, period, per_st);
 
-        const std::vector<std::string> sheads = {"Total", "Checked", "Good", "Alter", "Reject", "Alter pending", "Defects", "DHU %"};
+        const std::vector<std::string> sheads = {
+            "Total", "Checked", "Good", "Alter", "Reject", "Alter pending",
+            "Defects", "DHU %", "Alter %", "Reject %", "Pass %"
+        };
         for (size_t c = 0; c < sheads.size(); ++c) summary.set_string(3, static_cast<int>(c + 1), sheads[c], head_st);
         summary.set_string(4, 1, "All lines", make_dhu_body_style());
         summary.set_formula(4, 2, "SUM(" + rng(4) + ")", make_dhu_body_style("#,##0"));
@@ -956,27 +1151,45 @@ void DhuReport::export_xlsx(const std::wstring& path) const {
         summary.set_formula(4, 6, "D4-SUM(" + rng(8) + ")", make_dhu_body_style("#,##0"));
         summary.set_formula(4, 7, "SUM(" + rng(9) + ")", make_dhu_body_style("#,##0"));
         summary.set_formula(4, 8, "IF(B4=0,0,G4/B4)", make_dhu_body_style("0.00%"));
+        summary.set_formula(4, 9, "IF(B4=0,0,D4/B4)", make_dhu_body_style("0.00%"));
+        summary.set_formula(4, 10, "IF(B4=0,0,E4/B4)", make_dhu_body_style("0.00%"));
+        summary.set_formula(4, 11, "IF(B4=0,0,C4/B4)", make_dhu_body_style("0.00%"));
 
         std::set<std::string> line_set;
-        std::unordered_map<std::string, double> by_buyer;
+        std::unordered_map<std::string, double> by_buyer, by_style;
         for (const auto& r : sewing_rows) {
             line_set.insert(r.line);
             by_buyer[r.buyer] += r.defects;
+            by_style[r.style] += r.defects;
         }
         std::vector<std::string> lines_sorted(line_set.begin(), line_set.end());
-        std::vector<std::string> buyers_sorted;
+        std::sort(lines_sorted.begin(), lines_sorted.end(), [](const std::string& a, const std::string& b) {
+            char* ea = nullptr;
+            char* eb = nullptr;
+            long na = std::strtol(a.c_str(), &ea, 10);
+            long nb = std::strtol(b.c_str(), &eb, 10);
+            if (ea != a.c_str() && eb != b.c_str() && na != nb) return na < nb;
+            return a < b;
+        });
+        std::vector<std::string> buyers_sorted, styles_sorted;
         for (const auto& kv : by_buyer) buyers_sorted.push_back(kv.first);
         std::sort(buyers_sorted.begin(), buyers_sorted.end(), [&](const std::string& a, const std::string& b) {
             return by_buyer[a] > by_buyer[b];
         });
+        for (const auto& kv : by_style) styles_sorted.push_back(kv.first);
+        std::sort(styles_sorted.begin(), styles_sorted.end(), [&](const std::string& a, const std::string& b) {
+            return by_style[a] > by_style[b];
+        });
 
         auto write_grouped = [&](int top, const std::string& label, int key_col, const std::vector<std::string>& items) -> int {
-            std::vector<std::string> gh = {label, "Checked", "Good", "Alter", "Reject", "Alter pending", "Defects", "DHU %"};
+            std::vector<std::string> gh = {label, "Checked", "Good", "Alter", "Reject", "Alter pending",
+                                           "Defects", "DHU %", "Alter %", "Reject %", "Pass %"};
             for (size_t c = 0; c < gh.size(); ++c) summary.set_string(top, static_cast<int>(c + 1), gh[c], head_st);
             std::string kr = rng(key_col);
             for (size_t idx = 0; idx < items.size(); ++idx) {
                 int r = top + 1 + static_cast<int>(idx);
                 std::string ref = "$A" + std::to_string(r);
+                std::string rs = std::to_string(r);
                 auto sumif = [&](int col) { return "SUMIFS(" + rng(col) + "," + kr + "," + ref + ")"; };
                 summary.set_string(r, 1, items[idx], make_dhu_body_style());
                 summary.set_formula(r, 2, sumif(4), make_dhu_body_style("#,##0"));
@@ -985,7 +1198,10 @@ void DhuReport::export_xlsx(const std::wstring& path) const {
                 summary.set_formula(r, 5, sumif(7), make_dhu_body_style("#,##0"));
                 summary.set_formula(r, 6, sumif(6) + "-" + sumif(8), make_dhu_body_style("#,##0"));
                 summary.set_formula(r, 7, sumif(9), make_dhu_body_style("#,##0"));
-                summary.set_formula(r, 8, "IF(B" + std::to_string(r) + "=0,0,G" + std::to_string(r) + "/B" + std::to_string(r) + ")", make_dhu_body_style("0.00%"));
+                summary.set_formula(r, 8, "IF(B" + rs + "=0,0,G" + rs + "/B" + rs + ")", make_dhu_body_style("0.00%"));
+                summary.set_formula(r, 9, "IF(B" + rs + "=0,0,D" + rs + "/B" + rs + ")", make_dhu_body_style("0.00%"));
+                summary.set_formula(r, 10, "IF(B" + rs + "=0,0,E" + rs + "/B" + rs + ")", make_dhu_body_style("0.00%"));
+                summary.set_formula(r, 11, "IF(B" + rs + "=0,0,C" + rs + "/B" + rs + ")", make_dhu_body_style("0.00%"));
             }
             return top + static_cast<int>(items.size());
         };
@@ -993,9 +1209,11 @@ void DhuReport::export_xlsx(const std::wstring& path) const {
         summary.set_string(6, 1, "By line", sec_st);
         int end = write_grouped(7, "Line", 1, lines_sorted);
         summary.set_string(end + 2, 1, "By buyer", sec_st);
-        write_grouped(end + 3, "Buyer", 2, buyers_sorted);
-        const double sw[] = {22, 13, 13, 11, 11, 14, 11, 10};
-        for (int c = 0; c < 8; ++c) summary.set_col_width(c + 1, sw[c]);
+        end = write_grouped(end + 3, "Buyer", 2, buyers_sorted);
+        summary.set_string(end + 2, 1, "By style", sec_st);
+        write_grouped(end + 3, "Style", 3, styles_sorted);
+        const double sw[] = {24, 13, 13, 11, 11, 14, 11, 10, 10, 10, 10};
+        for (int c = 0; c < 11; ++c) summary.set_col_width(c + 1, sw[c]);
 
         // Defects Pareto
         auto& defects = *defects_ptr;
@@ -1082,7 +1300,7 @@ void DhuReport::export_xlsx(const std::wstring& path) const {
 
         const std::vector<std::string> sheads = {
             "Total", "Checked", "Good", "Reject", "Alter", "Spot",
-            "Reject Balance", "Alter Balance", "Defects", "DHU %", "Reject %"
+            "Reject Balance", "Alter Balance", "Defects", "DHU %", "Reject %", "Alter %", "Pass %"
         };
         for (size_t c = 0; c < sheads.size(); ++c) summary.set_string(3, static_cast<int>(c + 1), sheads[c], head_st);
         summary.set_string(4, 1, "All buyers", make_dhu_body_style());
@@ -1090,33 +1308,52 @@ void DhuReport::export_xlsx(const std::wstring& path) const {
         for (int i = 0; i < 8; ++i) summary.set_formula(4, i + 2, "SUM(" + rng(sum_cols[i]) + ")", make_dhu_body_style("#,##0"));
         summary.set_formula(4, 10, "IF(B4=0,0,I4/B4)", make_dhu_body_style("0.00%"));
         summary.set_formula(4, 11, "IF(B4=0,0,D4/B4)", make_dhu_body_style("0.00%"));
+        summary.set_formula(4, 12, "IF(B4=0,0,E4/B4)", make_dhu_body_style("0.00%"));
+        summary.set_formula(4, 13, "IF(B4=0,0,C4/B4)", make_dhu_body_style("0.00%"));
 
-        std::unordered_map<std::string, double> by_buyer;
-        for (const auto& r : finishing_rows) by_buyer[r.buyer] += r.defects + r.reject;
-        std::vector<std::string> buyers;
+        std::unordered_map<std::string, double> by_buyer, by_style;
+        for (const auto& r : finishing_rows) {
+            by_buyer[r.buyer] += r.defects + r.reject;
+            by_style[r.style] += r.defects + r.reject;
+        }
+        std::vector<std::string> buyers, styles;
         for (const auto& kv : by_buyer) buyers.push_back(kv.first);
         std::sort(buyers.begin(), buyers.end(), [&](const std::string& a, const std::string& b) {
             return by_buyer[a] > by_buyer[b];
         });
+        for (const auto& kv : by_style) styles.push_back(kv.first);
+        std::sort(styles.begin(), styles.end(), [&](const std::string& a, const std::string& b) {
+            return by_style[a] > by_style[b];
+        });
+
+        auto write_fin_grouped = [&](int top, const std::string& label, int key_col, const std::vector<std::string>& items) -> int {
+            const std::vector<std::string> bheads = {
+                label, "Checked", "Good", "Reject", "Alter", "Spot",
+                "Reject Balance", "Alter Balance", "Defects", "DHU %", "Reject %", "Alter %", "Pass %"
+            };
+            for (size_t c = 0; c < bheads.size(); ++c) summary.set_string(top, static_cast<int>(c + 1), bheads[c], head_st);
+            for (size_t idx = 0; idx < items.size(); ++idx) {
+                int r = top + 1 + static_cast<int>(idx);
+                std::string ref = "$A" + std::to_string(r);
+                std::string rs = std::to_string(r);
+                summary.set_string(r, 1, items[idx], make_dhu_body_style());
+                for (int i = 0; i < 8; ++i) {
+                    summary.set_formula(r, i + 2, "SUMIFS(" + rng(sum_cols[i]) + "," + rng(key_col) + "," + ref + ")", make_dhu_body_style("#,##0"));
+                }
+                summary.set_formula(r, 10, "IF(B" + rs + "=0,0,I" + rs + "/B" + rs + ")", make_dhu_body_style("0.00%"));
+                summary.set_formula(r, 11, "IF(B" + rs + "=0,0,D" + rs + "/B" + rs + ")", make_dhu_body_style("0.00%"));
+                summary.set_formula(r, 12, "IF(B" + rs + "=0,0,E" + rs + "/B" + rs + ")", make_dhu_body_style("0.00%"));
+                summary.set_formula(r, 13, "IF(B" + rs + "=0,0,C" + rs + "/B" + rs + ")", make_dhu_body_style("0.00%"));
+            }
+            return top + static_cast<int>(items.size());
+        };
 
         summary.set_string(6, 1, "By buyer", sec_st);
-        const std::vector<std::string> bheads = {
-            "Buyer", "Checked", "Good", "Reject", "Alter", "Spot",
-            "Reject Balance", "Alter Balance", "Defects", "DHU %", "Reject %"
-        };
-        for (size_t c = 0; c < bheads.size(); ++c) summary.set_string(7, static_cast<int>(c + 1), bheads[c], head_st);
-        for (size_t idx = 0; idx < buyers.size(); ++idx) {
-            int r = static_cast<int>(idx + 8);
-            std::string ref = "$A" + std::to_string(r);
-            summary.set_string(r, 1, buyers[idx], make_dhu_body_style());
-            for (int i = 0; i < 8; ++i) {
-                summary.set_formula(r, i + 2, "SUMIFS(" + rng(sum_cols[i]) + "," + rng(2) + "," + ref + ")", make_dhu_body_style("#,##0"));
-            }
-            summary.set_formula(r, 10, "IF(B" + std::to_string(r) + "=0,0,I" + std::to_string(r) + "/B" + std::to_string(r) + ")", make_dhu_body_style("0.00%"));
-            summary.set_formula(r, 11, "IF(B" + std::to_string(r) + "=0,0,D" + std::to_string(r) + "/B" + std::to_string(r) + ")", make_dhu_body_style("0.00%"));
-        }
-        const double sw[] = {22, 13, 13, 10, 10, 10, 14, 14, 10, 10, 10};
-        for (int c = 0; c < 11; ++c) summary.set_col_width(c + 1, sw[c]);
+        int fin_end = write_fin_grouped(7, "Buyer", 2, buyers);
+        summary.set_string(fin_end + 2, 1, "By style", sec_st);
+        write_fin_grouped(fin_end + 3, "Style", 3, styles);
+        const double sw[] = {24, 13, 13, 10, 10, 10, 14, 14, 10, 10, 10, 10, 10};
+        for (int c = 0; c < 13; ++c) summary.set_col_width(c + 1, sw[c]);
 
         int zero_cnt = 0, silent_cnt = 0, diff_cnt = 0, rb_cnt = 0;
         double zero_chk = 0, silent_pcs = 0, t_chk = 0;

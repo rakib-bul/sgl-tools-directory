@@ -12,10 +12,12 @@
 #include <commdlg.h>
 
 #include "engines.hpp"
+#include "module_registry.hpp"
 
 #include <algorithm>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -103,10 +105,7 @@ struct AppState {
     HWND statusbar = nullptr;
 
     // Loaded data
-    std::optional<sgl::PoReport> po_rep;
-    std::optional<sgl::DhuReport> dhu_rep;
-    std::optional<sgl::StoreReport> store_rep;
-    std::optional<sgl::ShipmentReport> ship_rep;
+    sgl::ReportSession report_session;
     sgl::PreviewData preview;
     std::wstring loaded_path;
     bool auto_output = true;
@@ -115,13 +114,8 @@ struct AppState {
 AppState g_app;
 
 const wchar_t* tool_title(sgl::ToolKind t) {
-    switch (t) {
-        case sgl::ToolKind::PoWise: return L"PO Wise Production Report (Sewing 95)";
-        case sgl::ToolKind::Dhu: return L"DHU Report Maker 95 (Sewing & Finishing)";
-        case sgl::ToolKind::Store: return L"Store Return & Replace Report";
-        case sgl::ToolKind::Shipment: return L"Shipment Report 2026 (Ex-Factory)";
-    }
-    return L"SGL Tools Suite";
+    const auto* module = sgl::module_for(t);
+    return module ? module->title : L"SGL Tools Suite";
 }
 
 void set_status(const std::wstring& s1, const std::wstring& s2) {
@@ -205,7 +199,7 @@ void refresh_preview_ui(bool keep_view = false) {
         for (size_t i = 0; i < g_app.preview.sheet_names.size(); ++i) {
             std::wstring sn = to_wide(g_app.preview.sheet_names[i]);
             SendMessageW(g_app.store_combo_sheet, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(sn.c_str()));
-            if (g_app.store_rep && g_app.store_rep->sheet_name == g_app.preview.sheet_names[i]) {
+            if (g_app.report_session.store_sheet() == g_app.preview.sheet_names[i]) {
                 active_idx = static_cast<int>(i);
             }
         }
@@ -232,24 +226,11 @@ bool load_current_tool(const std::string& store_sheet = "") {
         return false;
     }
     try {
-        switch (g_app.active_tool) {
-            case sgl::ToolKind::PoWise:
-                g_app.po_rep = sgl::PoReport::load(path);
-                g_app.preview = g_app.po_rep->build_preview(selected_po_columns());
-                break;
-            case sgl::ToolKind::Dhu:
-                g_app.dhu_rep = sgl::DhuReport::load(path, g_app.dhu_mode);
-                g_app.preview = g_app.dhu_rep->build_preview();
-                break;
-            case sgl::ToolKind::Store:
-                g_app.store_rep = sgl::StoreReport::load(path, store_sheet);
-                g_app.preview = g_app.store_rep->build_preview();
-                break;
-            case sgl::ToolKind::Shipment:
-                g_app.ship_rep = sgl::ShipmentReport::load(path);
-                g_app.preview = g_app.ship_rep->build_preview();
-                break;
+        if (!g_app.report_session.load(g_app.active_tool, path, g_app.dhu_mode,
+                                       store_sheet, selected_po_columns())) {
+            throw std::runtime_error("Unknown report module.");
         }
+        g_app.preview = g_app.report_session.preview();
         g_app.loaded_path = path;
         refresh_preview_ui(false);
         update_default_output(path);
@@ -310,20 +291,7 @@ void export_current_tool() {
         if (out_path.empty()) return;
     }
     try {
-        switch (g_app.active_tool) {
-            case sgl::ToolKind::PoWise:
-                g_app.po_rep->export_xlsx(out_path, selected_po_columns());
-                break;
-            case sgl::ToolKind::Dhu:
-                g_app.dhu_rep->export_xlsx(out_path);
-                break;
-            case sgl::ToolKind::Store:
-                g_app.store_rep->export_xlsx(out_path);
-                break;
-            case sgl::ToolKind::Shipment:
-                g_app.ship_rep->export_xlsx(out_path);
-                break;
-        }
+        g_app.report_session.export_xlsx(out_path, selected_po_columns());
         set_status(L"Exported: " + out_path, to_wide(g_app.preview.meta_text));
         MessageBoxW(g_app.hwnd, (L"Excel report saved successfully:\n\n" + out_path).c_str(),
                     L"Export Complete", MB_OK | MB_ICONINFORMATION);
@@ -340,7 +308,7 @@ void layout_controls(int w, int h) {
 
     // 1. Tool switcher bar
     int btn_w = (w - pad * 5) / 4;
-    for (int i = 0; i < 4; ++i) {
+    for (size_t i = 0; i < sgl::module_registry().size(); ++i) {
         MoveWindow(g_app.tool_btns[i], pad + i * (btn_w + pad), y, btn_w, 26, TRUE);
     }
     y += 32;
@@ -415,19 +383,16 @@ void switch_tool(sgl::ToolKind tool) {
     g_app.active_tool = tool;
     SetWindowTextW(g_app.banner_label, (std::wstring(L" ") + tool_title(tool)).c_str());
 
-    for (int i = 0; i < 4; ++i) {
+    for (size_t i = 0; i < sgl::module_registry().size(); ++i) {
         LONG_PTR st = GetWindowLongPtrW(g_app.tool_btns[i], GWL_STYLE);
-        if (i == static_cast<int>(tool)) st |= BS_DEFPUSHBUTTON;
+        if (i == static_cast<size_t>(tool)) st |= BS_DEFPUSHBUTTON;
         else st &= ~BS_DEFPUSHBUTTON;
         SetWindowLongPtrW(g_app.tool_btns[i], GWL_STYLE, st);
         InvalidateRect(g_app.tool_btns[i], nullptr, TRUE);
     }
 
-    const wchar_t* opt_title = L" Options ";
-    if (tool == sgl::ToolKind::PoWise) opt_title = L" Columns ";
-    else if (tool == sgl::ToolKind::Dhu) opt_title = L" Report Mode ";
-    else if (tool == sgl::ToolKind::Store) opt_title = L" Workbook Sheet ";
-    else if (tool == sgl::ToolKind::Shipment) opt_title = L" Shipment Summary KPIs ";
+    const auto* module = sgl::module_for(tool);
+    const wchar_t* opt_title = module ? module->option_title : L" Options ";
     SetWindowTextW(g_app.opt_group, opt_title);
 
     for (HWND h : g_app.po_checks) ShowWindow(h, tool == sgl::ToolKind::PoWise ? SW_SHOW : SW_HIDE);
@@ -471,10 +436,10 @@ void create_ui(HWND hwnd) {
     AppendMenuW(menubar, MF_POPUP, reinterpret_cast<UINT_PTR>(file_m), L"&File");
 
     HMENU tool_m = CreatePopupMenu();
-    AppendMenuW(tool_m, MF_STRING, ID_MENU_TOOL_BASE + 0, L"1. PO Wise Production");
-    AppendMenuW(tool_m, MF_STRING, ID_MENU_TOOL_BASE + 1, L"2. DHU Report Maker");
-    AppendMenuW(tool_m, MF_STRING, ID_MENU_TOOL_BASE + 2, L"3. Store Report");
-    AppendMenuW(tool_m, MF_STRING, ID_MENU_TOOL_BASE + 3, L"4. Shipment Report");
+    for (size_t i = 0; i < sgl::module_registry().size(); ++i) {
+        const auto& module = sgl::module_registry()[i];
+        AppendMenuW(tool_m, MF_STRING, ID_MENU_TOOL_BASE + static_cast<UINT>(i), module.menu_text);
+    }
     AppendMenuW(menubar, MF_POPUP, reinterpret_cast<UINT_PTR>(tool_m), L"&Tools");
 
     HMENU help_m = CreatePopupMenu();
@@ -490,9 +455,9 @@ void create_ui(HWND hwnd) {
         return h;
     };
 
-    const wchar_t* btn_names[4] = {L"1. PO Wise Report", L"2. DHU Report", L"3. Store Report", L"4. Shipment Report"};
-    for (int i = 0; i < 4; ++i) {
-        g_app.tool_btns[i] = make_ctrl(L"BUTTON", btn_names[i], BS_PUSHBUTTON, 0, ID_TOOL_BTN_BASE + i, true);
+    for (size_t i = 0; i < sgl::module_registry().size(); ++i) {
+        g_app.tool_btns[i] = make_ctrl(L"BUTTON", sgl::module_registry()[i].button_text,
+                                       BS_PUSHBUTTON, 0, ID_TOOL_BTN_BASE + static_cast<int>(i), true);
     }
 
     g_app.banner_label = make_ctrl(L"STATIC", L" PO Wise Production Report", SS_LEFT | SS_CENTERIMAGE, 0, 0, true);
@@ -639,11 +604,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                             L"About SGL Tools Suite", MB_OK | MB_ICONINFORMATION);
                 return 0;
             }
-            if (id >= ID_TOOL_BTN_BASE && id < ID_TOOL_BTN_BASE + 4) {
+            if (id >= ID_TOOL_BTN_BASE && id < ID_TOOL_BTN_BASE + static_cast<int>(sgl::module_registry().size())) {
                 switch_tool(static_cast<sgl::ToolKind>(id - ID_TOOL_BTN_BASE));
                 return 0;
             }
-            if (id >= ID_MENU_TOOL_BASE && id < ID_MENU_TOOL_BASE + 4) {
+            if (id >= ID_MENU_TOOL_BASE && id < ID_MENU_TOOL_BASE + static_cast<int>(sgl::module_registry().size())) {
                 switch_tool(static_cast<sgl::ToolKind>(id - ID_MENU_TOOL_BASE));
                 return 0;
             }
@@ -664,8 +629,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
                 return 0;
             }
-            if (id >= ID_PO_COL_BASE && id < ID_PO_COL_BASE + 25 && g_app.po_rep) {
-                g_app.preview = g_app.po_rep->build_preview(selected_po_columns());
+            if (id >= ID_PO_COL_BASE && id < ID_PO_COL_BASE + 25 &&
+                g_app.report_session.has_report() && g_app.report_session.kind() == sgl::ToolKind::PoWise) {
+                g_app.report_session.rebuild_preview(selected_po_columns());
+                g_app.preview = g_app.report_session.preview();
                 refresh_preview_ui(true);
                 return 0;
             }
